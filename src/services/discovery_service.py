@@ -833,10 +833,17 @@ def _attempt_pytetrad(
         search_obj, params,
     )
 
-    # 2) Aplica os parâmetros restantes pelo loop genérico de setters.
+    # 2) Mesma lógica para o score (algoritmos score-based como FGES): o
+    #    py-tetrad exige um `use_*` de score antes de `run_fges`, e o
+    #    `penalty_discount` é argumento desse setter, não um setter próprio.
+    remaining_params, score_applied = _apply_pytetrad_score(search_obj, remaining_params)
+
+    # 3) Aplica os parâmetros restantes pelo loop genérico de setters.
     applied_params = _apply_params_to_object(search_obj, remaining_params)
     if indep_test_applied is not None:
         applied_params["indep_test"] = indep_test_applied
+    if score_applied is not None:
+        applied_params.update(score_applied)
 
     result = _invoke_algorithm(search_obj, algorithm_key)
     edges, dot, extract_debug = _extract_pytetrad_result(search_obj, result, variable_names)
@@ -932,8 +939,91 @@ def _apply_pytetrad_independence_test(
 
 
 # ----------------------------------------------------------------------
+# Tradução de ``score`` para py-tetrad
+# ----------------------------------------------------------------------
+
+# Mapeia o nome do score (vindo da UI / parameter_registry) para o método
+# ``use_*`` da classe ``TetradSearch``.
+_PYTETRAD_SCORE_SETTERS = {
+    "sem_bic": "use_sem_bic",
+}
+
+# Parâmetros que são argumentos nomeados do setter de score (e não setters
+# próprios do TetradSearch).
+_PYTETRAD_SCORE_KWARGS = ("penalty_discount",)
+
+
+def _apply_pytetrad_score(
+    search_obj: Any,
+    params: dict,
+) -> Tuple[dict, Optional[dict]]:
+    """Aplica ``score`` no search_obj usando o setter correto do py-tetrad.
+
+    Retorna ``(remaining_params, score_applied)``, onde ``remaining_params``
+    é uma cópia de ``params`` sem as chaves consumidas (``score`` e seus
+    argumentos, e.g. ``penalty_discount``) e ``score_applied`` é o dict
+    dos valores efetivamente aplicados (``None`` se nada foi aplicado).
+
+    Sem esta tradução, ``run_fges`` falha com "requires a score" e a
+    execução cai sempre no fallback do causal-learn (GES).
+    """
+    remaining = dict(params or {})
+    score_name = remaining.pop("score", None)
+    if score_name is None:
+        return remaining, None
+
+    setter_name = _PYTETRAD_SCORE_SETTERS.get(score_name)
+    setter = getattr(search_obj, setter_name, None) if setter_name else None
+    if not callable(setter):
+        _log(f"AVISO | score desconhecido para py-tetrad: '{score_name}'.")
+        remaining["score"] = score_name
+        return remaining, None
+
+    kwargs = {
+        key: _coerce_param_value(remaining.pop(key))
+        for key in _PYTETRAD_SCORE_KWARGS
+        if key in remaining
+    }
+    try:
+        setter(**kwargs)
+        _log(f"py-tetrad: aplicou score='{score_name}' via {setter_name}({kwargs}).")
+        return remaining, {"score": score_name, **kwargs}
+    except Exception as exc:
+        _log(f"AVISO | py-tetrad: falha ao chamar {setter_name}({kwargs}): {exc}.")
+        remaining.update(kwargs)
+        remaining["score"] = score_name
+        return remaining, None
+
+
+# ----------------------------------------------------------------------
 # Dispatcher causal-learn (fallback)
 # ----------------------------------------------------------------------
+
+def _rename_fci_edges(result: dict, col_names: list) -> list:
+    """Converte as arestas do FCI (causal-learn) para strings TETRAD com nomes reais.
+
+    O causal-learn nomeia os nós como X1..Xn na ordem das colunas da matriz.
+    Usamos a ordem de ``G.get_nodes()`` para o mapeamento e preservamos o
+    texto original da relação (``o->``, ``o-o``, ``<->``, ``-->``).
+    """
+    graph = result.get("G")
+    if graph is None:
+        return [str(e) for e in result.get("edges", [])]
+    names = {
+        node.get_name(): col_names[i]
+        for i, node in enumerate(graph.get_nodes())
+        if i < len(col_names)
+    }
+    edges: list = []
+    for e in result.get("edges", []):
+        parts = str(e).split()
+        if len(parts) == 3:
+            a, rel, b = parts
+            edges.append(f"{names.get(a, a)} {rel} {names.get(b, b)}")
+        else:
+            edges.append(str(e))
+    return edges
+
 
 def _run_with_causallearn(
     algorithm_key: str,
@@ -954,7 +1044,7 @@ def _run_with_causallearn(
         edges = _edges_to_tetrad_strings(result, col_names)
     elif algorithm_key == "fci":
         result = _run_fci_with_causallearn(data_matrix, params)
-        edges = [str(e) for e in result.get("edges", [])]
+        edges = _rename_fci_edges(result, col_names)
         if not edges and "G" in result:
             edges = _edges_to_tetrad_strings(result, col_names)
     else:

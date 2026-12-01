@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/app
 
-ENV _JAVA_OPTIONS="-XX:UseSVE=0 -Xshare:off -XX:+UseContainerSupport -XX:MaxRAMPercentage=50"
+ENV _JAVA_OPTIONS="-XX:+IgnoreUnrecognizedVMOptions -XX:UseSVE=0 -Xshare:off -XX:+UseContainerSupport -XX:MaxRAMPercentage=50"
 
 WORKDIR /app
 
